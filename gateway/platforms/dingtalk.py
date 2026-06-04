@@ -24,6 +24,10 @@ Configuration in config.yaml:
         extra:
           client_id: "your-app-key"      # or DINGTALK_CLIENT_ID env var
           client_secret: "your-secret"   # or DINGTALK_CLIENT_SECRET env var
+          message_format: "text"         # "markdown" (default) | "text"
+                                         #   text → plain IM bubble (msgtype=text),
+                                         #   markdown markup stripped.
+                                         #   Or set DINGTALK_MESSAGE_FORMAT=text
 """
 
 import asyncio
@@ -754,6 +758,48 @@ def _looks_like_markdown(content: str) -> bool:
     return False
 
 
+# Markdown markup strippers for "text" message format. Order matters: code
+# fences and links before inline emphasis so we don't mangle their contents.
+_MD_FENCE_RE = re.compile(r"```[^\n`]*\n?")
+_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)[^)]*\)")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)[^)]*\)")
+_MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s*", re.MULTILINE)
+_MD_QUOTE_RE = re.compile(r"^\s{0,3}>\s?", re.MULTILINE)
+_MD_BULLET_RE = re.compile(r"^(\s*)[-*+]\s+", re.MULTILINE)
+_MD_RULE_RE = re.compile(r"^\s{0,3}(?:[-*_]\s?){3,}\s*$", re.MULTILINE)
+_MD_BOLD_RE = re.compile(r"(\*\*|__)(.+?)\1", re.DOTALL)
+_MD_ITALIC_RE = re.compile(r"(?<!\w)([*_])(?!\s)(.+?)(?<!\s)\1(?!\w)", re.DOTALL)
+_MD_CODE_RE = re.compile(r"`([^`]+)`")
+
+
+def _markdown_to_plain(content: str) -> str:
+    """Best-effort conversion of markdown prose to a plain-text IM bubble.
+
+    Strips the common constructs Hermes emits (headings, emphasis, inline
+    code, fenced code, bullets, blockquotes, horizontal rules) and rewrites
+    links/images to ``text (url)`` so nothing is silently dropped. This is
+    intentionally lossy — it favors a clean DingTalk ``text`` bubble over
+    fidelity. Markdown formatting is preserved when ``message_format`` is
+    left at its "markdown" default.
+    """
+    if not content:
+        return ""
+    s = content
+    s = _MD_FENCE_RE.sub("", s).replace("```", "")
+    s = _MD_IMAGE_RE.sub(lambda m: (f"{m.group(1)} {m.group(2)}").strip(), s)
+    s = _MD_LINK_RE.sub(lambda m: f"{m.group(1)} ({m.group(2)})", s)
+    s = _MD_RULE_RE.sub("", s)
+    s = _MD_HEADING_RE.sub("", s)
+    s = _MD_QUOTE_RE.sub("", s)
+    s = _MD_BULLET_RE.sub(r"\1• ", s)
+    s = _MD_BOLD_RE.sub(r"\2", s)
+    s = _MD_ITALIC_RE.sub(r"\2", s)
+    s = _MD_CODE_RE.sub(r"\1", s)
+    # Collapse 3+ blank lines that heading/rule removal can leave behind.
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+
 def _dingtalk_build_msg_param(
     content: str,
     *,
@@ -889,6 +935,7 @@ async def dingtalk_send_proactive(
     content: str,
     media_files: Optional[List[tuple[str, bool]]] = None,
     title: str = "Hermes",
+    message_format: str = "markdown",
 ) -> Dict[str, Any]:
     """Send a message via DingTalk Robot OpenAPI without Stream Mode.
 
@@ -938,9 +985,15 @@ async def dingtalk_send_proactive(
     results: List[Dict[str, Any]] = []
     primary_request_id = ""
 
-    # 1. Text first (if non-empty).  Smart markdown detection applied here.
+    # 1. Text first (if non-empty).  Smart markdown detection applied here,
+    # unless ``message_format`` forces a plain-text bubble.
     if content and content.strip():
-        msg_key, msg_param = _dingtalk_build_msg_param(content, title=title)
+        if str(message_format).strip().lower() == "text":
+            msg_key, msg_param = _dingtalk_build_msg_param(
+                _markdown_to_plain(content), title=title, msg_type="text",
+            )
+        else:
+            msg_key, msg_param = _dingtalk_build_msg_param(content, title=title)
         text_result = await _dingtalk_post_one(
             token=token, robot_code=robot_code, bucket=bucket,
             target_id=target_id, msg_key=msg_key, msg_param=msg_param,
@@ -1096,6 +1149,21 @@ class DingTalkAdapter(BasePlatformAdapter):
         self._client_secret: str = extra.get("client_secret") or os.getenv(
             "DINGTALK_CLIENT_SECRET", ""
         )
+
+        # Outbound message format. DingTalk renders ``sampleMarkdown`` replies
+        # inside a titled card; some users prefer a plain IM bubble. Set
+        # ``message_format: text`` (config extra) or ``DINGTALK_MESSAGE_FORMAT=text``
+        # (env) to send ``msgtype: text`` with markdown markup stripped.
+        # Defaults to "markdown" to preserve historical behavior.
+        self._message_format: str = str(
+            extra.get("message_format")
+            or extra.get("reply_format")
+            or os.getenv("DINGTALK_MESSAGE_FORMAT")
+            or os.getenv("DINGTALK_REPLY_FORMAT")
+            or "markdown"
+        ).strip().lower()
+        if self._message_format not in ("markdown", "text"):
+            self._message_format = "markdown"
 
         # Group-chat gating (mirrors Slack/Telegram/Discord/WhatsApp conventions).
         # Mention state is the structured ``is_in_at_list`` attribute from the
@@ -2471,6 +2539,7 @@ class DingTalkAdapter(BasePlatformAdapter):
                     robot_code=self._robot_code,
                     chat_id=chat_id,
                     content=content,
+                    message_format=self._message_format,
                 )
                 if result.get("success"):
                     return SendResult(
@@ -2525,13 +2594,20 @@ class DingTalkAdapter(BasePlatformAdapter):
             logger.warning("[%s] AI Card send failed, falling back to webhook", self.name)
 
         logger.debug("[%s] Sending via webhook", self.name)
-        # Normalize markdown for DingTalk
-        normalized = self._normalize_markdown(content[: self.MAX_MESSAGE_LENGTH])
-
-        payload = {
-            "msgtype": "markdown",
-            "markdown": {"title": "Hermes", "text": normalized},
-        }
+        if self._message_format == "text":
+            # Plain IM bubble: strip markdown markup and send msgtype=text.
+            plain = _markdown_to_plain(content[: self.MAX_MESSAGE_LENGTH])
+            payload = {
+                "msgtype": "text",
+                "text": {"content": plain},
+            }
+        else:
+            # Normalize markdown for DingTalk
+            normalized = self._normalize_markdown(content[: self.MAX_MESSAGE_LENGTH])
+            payload = {
+                "msgtype": "markdown",
+                "markdown": {"title": "Hermes", "text": normalized},
+            }
 
         # Optional @mention: metadata may carry ``at_user_ids`` (list of
         # staff_ids) or ``at_all`` (bool) which DingTalk's custom-robot
